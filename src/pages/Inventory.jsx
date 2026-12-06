@@ -4,10 +4,14 @@ import { api, getDirectImageUrl } from '../utils/api';
 import { Plus, Search, AlertTriangle, Image as ImageIcon, PackagePlus, Edit, Trash2 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import ImagePreviewModal from '../components/ImagePreviewModal';
+import { db } from '../utils/firebase';
+import { collection, onSnapshot, query, where } from 'firebase/firestore';
+import { buildPendingMap, computeAvailableBalance } from '../utils/stockHelper';
 import './Inventory.css';
 
 export default function Inventory() {
   const [items, setItems] = useState([]);
+  const [pendingMap, setPendingMap] = useState({});
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [showModal, setShowModal] = useState(false);
@@ -20,15 +24,35 @@ export default function Inventory() {
   const loadData = async () => {
     setLoading(true);
     try {
-      const data = await api.getData();
-      setItems(data.inventory);
+      const data = await api.getData(true);
+      setItems(data.inventory || []);
+      setPendingMap(buildPendingMap(data.requests || []));
     } catch (e) {
       console.error(e);
     }
     setLoading(false);
   };
 
-  useEffect(() => { loadData(); }, []);
+  useEffect(() => {
+    const handleSnapshotError = (err) => {
+      console.error(err);
+      setLoading(false);
+    };
+
+    const unsubInv = onSnapshot(collection(db, 'inventory'), (snap) => {
+      setItems(snap.docs.map((d) => d.data()));
+      setLoading(false);
+    }, handleSnapshotError);
+
+    const unsubReq = onSnapshot(query(collection(db, 'requests'), where('Status', '==', 'Pending')), (snap) => {
+      setPendingMap(buildPendingMap(snap.docs.map((d) => d.data())));
+    }, handleSnapshotError);
+
+    return () => {
+      unsubInv();
+      unsubReq();
+    };
+  }, []);
 
   const handleImageChange = (e) => {
     if (e.target.files[0]) {
@@ -163,6 +187,9 @@ export default function Inventory() {
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '1.5rem', marginTop: '1.5rem' }}>
           {filteredItems.map(item => {
             const isLow = parseInt(item.Balance) <= parseInt(item.MinStock);
+            const pendingQty = pendingMap[item.ID] || 0;
+            const availableBalance = computeAvailableBalance(item.Balance, pendingQty);
+            const unit = item.BaseUnit || 'ชิ้น';
             return (
               <div key={item.ID} className={`item-card glass-panel ${isLow ? 'low-stock-card' : ''}`} style={{ position: 'relative', overflow: 'hidden' }}>
                 <div className="item-img-container" onClick={() => setPreviewImage(getDirectImageUrl(item.ImageURL))} style={{ height: '180px' }}>
@@ -183,17 +210,24 @@ export default function Inventory() {
                   <h3 className="item-name" style={{ fontSize: '1.1rem', marginBottom: '0.5rem', lineHeight: '1.4' }}>{item.Name}</h3>
                   <div className="item-category" style={{ fontSize: '0.75rem', padding: '0.2rem 0.6rem', marginBottom: '1rem', background: 'var(--primary-light)', color: 'var(--primary)', borderRadius: '4px', display: 'inline-block' }}>{item.Category}</div>
                   
+                  {pendingQty > 0 && (
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.78rem', padding: '0.45rem 0.65rem', marginBottom: '0.75rem', borderRadius: '8px', background: 'var(--warning-light)', color: '#92400e', fontWeight: '500' }}>
+                      <span>รอจัดของ: <strong>{pendingQty} {unit}</strong></span>
+                      <span>พร้อมเบิก: <strong>{availableBalance} {unit}</strong></span>
+                    </div>
+                  )}
+
                   <div className="item-stats" style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px dashed var(--border-light)', paddingTop: '1rem', marginTop: 'auto' }}>
                     <div className="stat-box">
-                      <div className="stat-label" style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>คงเหลือ</div>
+                      <div className="stat-label" style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>คงเหลือในคลัง</div>
                       <div className={`stat-val ${isLow ? 'text-danger' : 'text-main'}`} style={{ fontSize: '1.4rem', fontWeight: '700' }}>
-                        {item.Balance} <span style={{ fontSize: '0.85rem', fontWeight: 'normal', color: 'var(--text-muted)' }}>{item.BaseUnit || 'ชิ้น'}</span>
+                        {item.Balance} <span style={{ fontSize: '0.85rem', fontWeight: 'normal', color: 'var(--text-muted)' }}>{unit}</span>
                       </div>
                     </div>
                     <div className="stat-box" style={{ textAlign: 'right' }}>
                       <div className="stat-label" style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>ขั้นต่ำ</div>
                       <div className="stat-val text-muted" style={{ fontSize: '1.4rem', fontWeight: '700' }}>
-                        {item.MinStock} <span style={{ fontSize: '0.85rem', fontWeight: 'normal' }}>{item.BaseUnit || 'ชิ้น'}</span>
+                        {item.MinStock} <span style={{ fontSize: '0.85rem', fontWeight: 'normal' }}>{unit}</span>
                       </div>
                     </div>
                   </div>

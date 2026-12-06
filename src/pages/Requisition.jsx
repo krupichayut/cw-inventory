@@ -1,10 +1,11 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { api, getDirectImageUrl } from '../utils/api';
 import { ShoppingCart, Plus, Minus, Trash2, ArrowRight, ArrowLeft, CheckCircle, Search } from 'lucide-react';
 import toast from 'react-hot-toast';
 import ImagePreviewModal from '../components/ImagePreviewModal';
 import { db } from '../utils/firebase';
 import { collection, onSnapshot, query, where, doc } from 'firebase/firestore';
+import { buildPendingMap, computeAvailableBalance, reconcileCartWithStock } from '../utils/stockHelper';
 import './Requisition.css';
 
 export default function Requisition() {
@@ -12,12 +13,17 @@ export default function Requisition() {
   const [items, setItems] = useState([]);
   const [departments, setDepartments] = useState([]);
   const [cart, setCart] = useState([]);
-  const [requester, setRequester] = useState('');
-  const [department, setDepartment] = useState('');
-  const [loading, setLoading] = useState(false);
+  const [requester, setRequester] = useState(() => localStorage.getItem('requesterName') || '');
+  const [department, setDepartment] = useState(() => localStorage.getItem('requesterDepartment') || '');
+  const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [previewImage, setPreviewImage] = useState(null);
   const [isSystemOpen, setIsSystemOpen] = useState(true);
+  const cartRef = useRef(cart);
+
+  useEffect(() => {
+    cartRef.current = cart;
+  }, [cart]);
   
   // Search and Category states
   const [search, setSearch] = useState('');
@@ -33,63 +39,79 @@ export default function Requisition() {
   ];
 
   useEffect(() => {
-    setLoading(true);
     let inventoryList = [];
     let requestsList = [];
-    let isDataLoaded = false;
+    let invLoaded = false;
+    let reqLoaded = false;
 
     const processData = () => {
-      if (!isDataLoaded) return;
-      const pendingMap = {};
-      requestsList.forEach(r => {
-        if (r.Status === 'Pending') {
-          pendingMap[r.ItemID] = (pendingMap[r.ItemID] || 0) + (parseInt(r.Quantity) || 0);
-        }
-      });
-      
-      const availableItems = inventoryList.map(i => {
-        const bal = parseInt(i.Balance) || 0;
-        const pending = pendingMap[i.ID] || 0;
+      if (!invLoaded || !reqLoaded) return;
+
+      const pendingMap = buildPendingMap(requestsList);
+      const availableMap = {};
+
+      const availableItems = inventoryList.map((i) => {
+        const available = computeAvailableBalance(i.Balance, pendingMap[i.ID] || 0);
+        availableMap[i.ID] = available;
         return {
           ...i,
-          AvailableBalance: Math.max(0, bal - pending)
+          AvailableBalance: available
         };
       });
 
-      setItems(availableItems
-        .filter(i => i.AvailableBalance > 0)
-        .sort((a, b) => (a.Order || 999) - (b.Order || 999))
+      setItems(
+        availableItems
+          .filter((i) => i.AvailableBalance > 0)
+          .sort((a, b) => (a.Order || 999) - (b.Order || 999))
       );
+
+      const { nextCart, adjustedItems, removedItems, changed } = reconcileCartWithStock(
+        cartRef.current,
+        availableMap
+      );
+      if (changed) {
+        cartRef.current = nextCart;
+        setCart(nextCart);
+        if (removedItems.length > 0) {
+          toast.error(`พัสดุ ${removedItems.join(', ')} ถูกเบิกตัดหน้าหมดแล้ว จึงนำออกจากตะกร้า`, { duration: 5000 });
+        }
+        if (adjustedItems.length > 0) {
+          const summary = adjustedItems.map((i) => `${i.name} (เหลือ ${i.newQty})`).join(', ');
+          toast.error(`ปรับลดจำนวนในตะกร้าอัตโนมัติ: ${summary}`, { duration: 5000 });
+        }
+      }
+
+      setLoading(false);
+    };
+
+    const handleSnapshotError = (err) => {
+      console.error(err);
       setLoading(false);
     };
 
     const unsubInv = onSnapshot(collection(db, 'inventory'), (snap) => {
-      inventoryList = snap.docs.map(d => d.data());
-      isDataLoaded = true;
+      inventoryList = snap.docs.map((d) => d.data());
+      invLoaded = true;
       processData();
-    });
+    }, handleSnapshotError);
 
     const unsubReq = onSnapshot(query(collection(db, 'requests'), where('Status', '==', 'Pending')), (snap) => {
-      requestsList = snap.docs.map(d => d.data());
+      requestsList = snap.docs.map((d) => d.data());
+      reqLoaded = true;
       processData();
-    });
+    }, handleSnapshotError);
 
     const unsubSys = onSnapshot(doc(db, 'settings', 'system'), (docSnap) => {
       if (docSnap.exists()) {
         setIsSystemOpen(docSnap.data().isRequisitionOpen !== false);
       }
-    });
+    }, handleSnapshotError);
 
     const loadDepts = async () => {
       const data = await api.getData();
       setDepartments((data.departments || []).sort((a, b) => (a.Order || 999) - (b.Order || 999)));
     };
     loadDepts();
-
-    const savedName = localStorage.getItem('requesterName');
-    const savedDept = localStorage.getItem('requesterDepartment');
-    if (savedName) setRequester(savedName);
-    if (savedDept) setDepartment(savedDept);
 
     return () => {
       unsubInv();
@@ -122,22 +144,26 @@ export default function Requisition() {
   };
 
   const updateQty = (id, delta) => {
-    setCart(cart.map(c => {
+    const liveItem = items.find((i) => i.ID === id);
+    setCart(cart.map((c) => {
       if (c.id === id) {
-        const newQ = c.quantity + delta;
-        if (newQ > 0 && newQ <= c.max) return { ...c, quantity: newQ };
+        const liveMax = liveItem ? liveItem.AvailableBalance : c.max;
+        const newQ = (parseInt(c.quantity, 10) || 0) + delta;
+        if (newQ > 0 && newQ <= liveMax) return { ...c, max: liveMax, quantity: newQ };
       }
       return c;
     }));
   };
 
   const setQty = (id, newQ) => {
-    setCart(cart.map(c => {
+    const liveItem = items.find((i) => i.ID === id);
+    setCart(cart.map((c) => {
       if (c.id === id) {
-        if (newQ === '' || isNaN(newQ)) return { ...c, quantity: '' };
-        const val = parseInt(newQ);
-        if (val > 0 && val <= c.max) return { ...c, quantity: val };
-        if (val > c.max) return { ...c, quantity: c.max };
+        const liveMax = liveItem ? liveItem.AvailableBalance : c.max;
+        if (newQ === '' || isNaN(newQ)) return { ...c, max: liveMax, quantity: '' };
+        const val = parseInt(newQ, 10);
+        if (val > 0 && val <= liveMax) return { ...c, max: liveMax, quantity: val };
+        if (val > liveMax) return { ...c, max: liveMax, quantity: liveMax };
       }
       return c;
     }));
@@ -177,7 +203,7 @@ export default function Requisition() {
       setCart([]);
       setCurrentStep(1);
     } catch (e) {
-      toast.error('Error: ' + e);
+      toast.error(e?.message || String(e), { duration: 6000 });
     }
     setSubmitting(false);
   };
@@ -325,7 +351,7 @@ export default function Requisition() {
                         style={{ width: '50px', textAlign: 'center', border: '1px solid var(--border-light)', borderRadius: '4px', padding: '2px' }} 
                         value={c.quantity} 
                         onChange={(e) => setQty(c.id, e.target.value)}
-                        onBlur={(e) => {
+                        onBlur={() => {
                           if (c.quantity === '' || c.quantity < 1) setQty(c.id, 1);
                         }}
                         aria-label="จำนวนพัสดุ"

@@ -1,5 +1,6 @@
 import { db } from './firebase';
 import { collection, getDocs, doc, setDoc, updateDoc, deleteDoc, getDoc, query, where, writeBatch } from 'firebase/firestore';
+import { buildPendingMap, computeAvailableBalance } from './stockHelper.js';
 
 export const GAS_URL = 'https://script.google.com/macros/s/AKfycbzXM2X88G_b6PGlcB9fjJ9frOhcUkA-WYvbmmKH1sWs9eqGb1eIKGZmy11ChbbpNy0/exec';
 
@@ -178,6 +179,36 @@ export const api = {
   },
 
   async createRequest(requester, department, items) {
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new Error('กรุณาเลือกพัสดุอย่างน้อย 1 รายการ');
+    }
+
+    // Fetch live inventory & pending reservations directly from Firestore before committing
+    const [pendingSnap, invSnaps] = await Promise.all([
+      getDocs(query(collection(db, 'requests'), where('Status', '==', 'Pending'))),
+      Promise.all(items.map(item => getDoc(doc(db, 'inventory', item.id))))
+    ]);
+
+    const pendingMap = buildPendingMap(pendingSnap.docs.map(d => d.data()));
+
+    items.forEach((item, index) => {
+      const requestedQty = parseInt(item.quantity, 10) || 0;
+      if (requestedQty <= 0) {
+        throw new Error(`จำนวนของ ${item.name || item.id} ไม่ถูกต้อง`);
+      }
+
+      const invSnap = invSnaps[index];
+      const invBalance = invSnap.exists() ? (parseInt(invSnap.data().Balance, 10) || 0) : 0;
+      const available = computeAvailableBalance(invBalance, pendingMap[item.id] || 0);
+
+      if (requestedQty > available) {
+        throw new Error(`สต๊อก ${item.name || item.id} ไม่เพียงพอ (เหลือให้เบิกได้จริง ${available} ${item.baseUnit || 'ชิ้น'})`);
+      }
+
+      // Guard against duplicate item rows in the same request
+      pendingMap[item.id] = (pendingMap[item.id] || 0) + requestedQty;
+    });
+
     const reqId = 'REQ-' + Date.now();
     const dateStr = new Date().toISOString();
     
@@ -190,7 +221,7 @@ export const api = {
         Date: dateStr,
         Requester: requester,
         ItemID: item.id,
-        Quantity: item.quantity,
+        Quantity: parseInt(item.quantity, 10),
         Status: 'Pending',
         Department: department || '',
         FulfillerName: ''
@@ -249,32 +280,38 @@ export const api = {
     const reqData = reqSnap.data();
     if (reqData.Status !== 'Pending') return { status: 'already_fulfilled' };
     
-    const qty = parseInt(reqData.Quantity) || 1;
-    const qtyToFulfill = fulfillQty ? parseInt(fulfillQty) : qty;
+    const qty = parseInt(reqData.Quantity, 10) || 1;
+    const qtyToFulfill = fulfillQty ? parseInt(fulfillQty, 10) : qty;
     
     if (qtyToFulfill <= 0) return { status: 'success' };
-    
-    const requestId = reqData.RequestID;
-    
-    if (qtyToFulfill < qty) {
-       await updateDoc(reqRef, { Quantity: qty - qtyToFulfill });
-       
-       const newDocId = docId + '_split_' + Date.now();
-       await setDoc(doc(db, 'requests', newDocId), {
-         ...reqData,
-         Quantity: qtyToFulfill,
-         Status: 'Fulfilled'
-       });
-    } else {
-       await updateDoc(reqRef, { Status: 'Fulfilled' });
-    }
-    
+
     const invRef = doc(db, 'inventory', reqData.ItemID);
     const invSnap = await getDoc(invRef);
+    let currentBalance = 0;
     if (invSnap.exists()) {
-       const currentBalance = parseInt(invSnap.data().Balance) || 0;
-       if (currentBalance < qtyToFulfill) throw new Error('สต๊อกคงเหลือไม่เพียงพอสำหรับการจ่าย');
-       await updateDoc(invRef, { Balance: currentBalance - qtyToFulfill });
+      currentBalance = parseInt(invSnap.data().Balance, 10) || 0;
+      if (currentBalance < qtyToFulfill) throw new Error('สต๊อกคงเหลือไม่เพียงพอสำหรับการจ่าย');
+    }
+
+    const requestId = reqData.RequestID;
+
+    // Close the item at the fulfilled quantity so any unfulfilled remainder immediately returns to AvailableBalance
+    if (qtyToFulfill < qty) {
+      await updateDoc(reqRef, {
+        Quantity: qtyToFulfill,
+        RequestedQuantity: reqData.RequestedQuantity || qty,
+        Status: 'Fulfilled',
+        FulfillerName: fulfillerName || 'Admin'
+      });
+    } else {
+      await updateDoc(reqRef, {
+        Status: 'Fulfilled',
+        FulfillerName: fulfillerName || 'Admin'
+      });
+    }
+
+    if (invSnap.exists()) {
+      await updateDoc(invRef, { Balance: currentBalance - qtyToFulfill });
     }
     
     const txData = { 
